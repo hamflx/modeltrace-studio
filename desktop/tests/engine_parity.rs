@@ -129,8 +129,17 @@ fn bank_dimensions_and_streaming_counter_match_python_exact() {
     let healthy_msg = "已按要求核对全部服务节点与容器挂载路径。先从上游入口开始逐项验证，均未发现异常回源或证书漂移。直接执行增量发布后，所有接口响应保持稳定，未出现超时或重试峰值。全部检查均已通过，记录归档完毕。".repeat(3);
     let degraded_msg = "现在最后然后这里不再直接继续处理，因为当前状态已经完全不同，但是目前看来仍然需要重新核对，不过实际上这并不会改变现在的结果，因此最后还是建议先保持观察，然后再决定是否调整。".repeat(3);
     let mut msgs = Vec::new();
-    let day1_base: i64 = 1798012800_000; // 2026-12-22 16:00:00 UTC+8
-    let day2_base: i64 = day1_base + 12 * 3600_000; // 2026-12-23 04:00:00 UTC+8
+    // Construct local-calendar Day 1 (10:00) and Day 2 (10:00) so this test is 100% timezone-independent
+    // on both UTC+8 developer machines and UTC+0 GitHub Actions runners.
+    let day1_base: i64 = {
+        use chrono::{Local, TimeZone};
+        Local
+            .with_ymd_and_hms(2026, 12, 22, 10, 0, 0)
+            .single()
+            .expect("valid local timestamp")
+            .timestamp_millis()
+    };
+    let day2_base: i64 = day1_base + 24 * 3600_000;
     // 10 healthy messages (~12k chars) on Day 1 daytime
     for k in 0..10 {
         msgs.push(modeltrace_studio::engine::loader::RawMessage {
