@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+.pytest_cache/
+
+# Raw local calibration & conversation logs (never commit personal data)
+raw_runs/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.jsonl.zst
+
+# Rust build artifacts & rotated local executables
+target/
+desktop/target/
+desktop/crates/wanxiang/target/
+*.prev.*.old
+*.gz
+.DS_Store
+Thumbs.db

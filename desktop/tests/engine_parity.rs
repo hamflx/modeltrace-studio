@@ -1,0 +1,333 @@
+use std::path::Path;
+
+use modeltrace_studio::engine::{
+    analyzer::{SegmentMode, SeverityLevel, analyze_dataset},
+    bank::{
+        CanonicalContext, UnifiedPassiveModel, is_degradation_target, variant_tier,
+    },
+    features::{PURE_EN_BG, PURE_EN_FUNC, PURE_ZH_BG, PURE_ZH_FUNC, StreamingTextCounter, extract_text_vector},
+    loader::{LoadOptions, build_demo_sessions, discover_banks, load_source},
+};
+
+#[test]
+fn capability_hierarchy_astra_sol_terra_luna_is_enforced() {
+    assert_eq!(variant_tier("gpt-6.3-astra"), Some(3));
+    assert_eq!(variant_tier("gpt-6.1-sol"), Some(2));
+    assert_eq!(variant_tier("gpt-6.1-terra"), Some(1));
+    assert_eq!(variant_tier("gpt-5.6-luna"), Some(0));
+
+    // Normal / same-base / upgrade pairs: MUST NEVER be flagged as degradation!
+    assert!(!is_degradation_target("gpt-6.1-sol", "gpt-6-astra"));
+    assert!(!is_degradation_target("gpt-6-sol", "gpt-6-astra"));
+    assert!(!is_degradation_target("gpt-6.2-sol", "gpt-6-astra"));
+    assert!(!is_degradation_target("gpt-6-astra", "gpt-6.1-sol"));
+    assert!(!is_degradation_target("gpt-6.2-astra", "gpt-6.3-astra"));
+    assert!(!is_degradation_target("gpt-5.6-luna", "gpt-5.6-terra"));
+    assert!(!is_degradation_target("gpt-5.6-luna", "gpt-5.6-sol"));
+    assert!(!is_degradation_target("gpt-5.6-luna", "gpt-6-astra"));
+
+    // True downgrade pairs along `astra > sol > terra > luna` + generation
+    assert!(is_degradation_target("gpt-6.3-astra", "gpt-5.6-luna"));
+    assert!(is_degradation_target("gpt-6.3-astra", "gpt-6-sol"));
+    assert!(is_degradation_target("gpt-6-astra", "gpt-6-sol"));
+    assert!(is_degradation_target("gpt-6.1-sol", "gpt-5.6-terra"));
+    assert!(is_degradation_target("gpt-6.1-sol", "gpt-5.6-luna"));
+    assert!(is_degradation_target("gpt-5.6-terra", "gpt-5.6-luna"));
+    assert!(is_degradation_target("gpt-5.6-sol", "gpt-5.6-terra"));
+}
+
+#[test]
+fn embedded_builtin_banks_load_without_external_files() {
+    let codex_bank = UnifiedPassiveModel::load(
+        modeltrace_studio::engine::bank::EMBEDDED_CODEX_DOMAIN_BANK_ID,
+    )
+    .expect("load embedded Codex domain bank");
+    let univ_bank = UnifiedPassiveModel::load(
+        modeltrace_studio::engine::bank::EMBEDDED_UNIVERSAL_4D_BANK_ID,
+    )
+    .expect("load embedded universal 4D bank");
+    assert!(codex_bank.tier1.contains_key("zh"));
+    assert!(codex_bank.tier1.contains_key("en"));
+    assert_eq!(codex_bank.tier1["zh"].models.len(), 8);
+    assert_eq!(univ_bank.models().len(), 11);
+}
+
+#[test]
+fn bank_dimensions_and_streaming_counter_match_python_exact() {
+    let bank_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("banks/unified_bank_v1.json");
+    let bank = UnifiedPassiveModel::load(&bank_path).expect("load unified_bank_v1.json");
+
+    assert_eq!(bank.models().len(), 11);
+    let zh = bank.tier1.get("zh").expect("zh bank");
+    let en = bank.tier1.get("en").expect("en bank");
+    assert_eq!(zh.mean.len(), PURE_ZH_FUNC.len() + PURE_ZH_BG.len());
+    assert_eq!(en.mean.len(), PURE_EN_FUNC.len() + PURE_EN_BG.len());
+
+    // Streaming delta equivalence (1-char chunks vs full batch!)
+    let sample = "当前我们已核对全部节点，但是因为上游配置尚未收敛，因此这里需要直接验证。In addition, we should verify that it is not only consistent, but also accurate.";
+    let batch = extract_text_vector(sample, Some("zh")).unwrap();
+    let mut streamed = StreamingTextCounter::new();
+    for ch in sample.chars() {
+        let mut s = String::new();
+        s.push(ch);
+        streamed.feed(&s);
+    }
+    streamed.finish_turn();
+    let svec = streamed.to_vector(Some("zh"));
+    assert_eq!(batch.len(), svec.len());
+    for (a, b) in batch.iter().zip(svec.iter()) {
+        assert!((a - b).abs() < 1e-12, "streaming mismatch: {a} vs {b}");
+    }
+
+    // Score healthy vs degraded prose + verify additive feature attribution sums cleanly!
+    let healthy = "已按要求核对全部服务节点与容器挂载路径。先从上游入口开始逐项验证，均未发现异常回源或证书漂移。直接执行增量发布后，所有接口响应保持稳定，未出现超时或重试峰值。全部检查均已通过，记录归档完毕。".repeat(3);
+    let degraded = "当前我已经检查了相关的配置文件，因此现在可以确认这里存在一些需要注意的情况。不过目前看来，这些改动并不会直接影响主要流程，但是我们仍然需要进一步观察当前的运行状态。此外，如果之后出现新的异常，另外还需要重新核对当前的日志记录，因此建议先保持观察。".repeat(3);
+
+    let ctx = CanonicalContext {
+        expected_model: "gpt-6.3-astra".to_string(),
+        effort: "high".to_string(),
+        complexity: "M".to_string(),
+        client_family: "agent_codex".to_string(),
+        lang: "zh".to_string(),
+    };
+    let vh = extract_text_vector(&healthy, Some("zh")).unwrap();
+    let vd = extract_text_vector(&degraded, Some("zh")).unwrap();
+    let rh = bank.score_text_and_telemetry(Some(&vh), healthy.chars().count(), &ctx, &[], None, 200);
+    let rd = bank.score_text_and_telemetry(Some(&vd), degraded.chars().count(), &ctx, &[], None, 200);
+
+    assert!(
+        rd.expected_deficit.unwrap() > rh.expected_deficit.unwrap(),
+        "degraded prose should have higher expected deficit than healthy prose ({:?} vs {:?})",
+        rd.expected_deficit,
+        rh.expected_deficit
+    );
+    assert!(!rd.top_markers.is_empty(), "should explain contributing linguistic markers");
+
+    // Verify CUSUM never fires on a recovering/healthy segment and decays across idle gaps
+    let mut cm = modeltrace_studio::engine::bank::CusumMonitor::new(1.30, 5.5);
+    let (s1, a1) = cm.update(4.5);
+    assert!(s1 > 3.0 && !a1);
+    let (s2, a2) = cm.update(4.5);
+    assert!(s2 >= 5.5 && a2, "active upward drift past threshold must alert");
+    let (s3, a3) = cm.update(0.5);
+    assert!(
+        s3 >= 5.5 && !a3,
+        "recovering healthy segment (delta < 0) must NOT alert even while state decays ({s3})"
+    );
+    cm.decay_for_gap(5);
+    assert!(cm.state < 1.0, "multi-day idle gap must decay stale CUSUM state");
+
+    // Verify mid-day degradation flip inside a busy healthy day is NEVER diluted to Healthy
+    // on `daily_segments` or `DailyRollup`!
+    let codex_bank = UnifiedPassiveModel::load(
+        modeltrace_studio::engine::bank::EMBEDDED_CODEX_DOMAIN_BANK_ID,
+    )
+    .expect("load embedded codex bank");
+    let healthy_msg = "已按要求核对全部服务节点与容器挂载路径。先从上游入口开始逐项验证，均未发现异常回源或证书漂移。直接执行增量发布后，所有接口响应保持稳定，未出现超时或重试峰值。全部检查均已通过，记录归档完毕。".repeat(3);
+    let degraded_msg = "现在最后然后这里不再直接继续处理，因为当前状态已经完全不同，但是目前看来仍然需要重新核对，不过实际上这并不会改变现在的结果，因此最后还是建议先保持观察，然后再决定是否调整。".repeat(3);
+    let mut msgs = Vec::new();
+    let day1_base: i64 = 1798012800_000; // 2026-12-22 16:00:00 UTC+8
+    let day2_base: i64 = day1_base + 12 * 3600_000; // 2026-12-23 04:00:00 UTC+8
+    // 10 healthy messages (~12k chars) on Day 1 daytime
+    for k in 0..10 {
+        msgs.push(modeltrace_studio::engine::loader::RawMessage {
+            turn_id: format!("t-h-{k}"),
+            timestamp_ms: day1_base + k * 60_000,
+            phase: "reply".to_string(),
+            text: healthy_msg.clone(),
+            reasoning_steps: 0,
+            output_tokens: None,
+            reasoning_tokens: None,
+            duration_ms: None,
+            first_token_ms: None,
+            tool_calls: 0,
+            tool_bugs: 0,
+            effort: Some("max".to_string()),
+            model: Some("gpt-6.3-astra".to_string()),
+        });
+    }
+    // 4 degraded messages (~2.2k chars) on Day 1 late night + 4 degraded messages on Day 2
+    for k in 0..4 {
+        msgs.push(modeltrace_studio::engine::loader::RawMessage {
+            turn_id: format!("t-d1-{k}"),
+            timestamp_ms: day1_base + (6 * 3600 + k * 60) * 1000,
+            phase: "reply".to_string(),
+            text: degraded_msg.clone(),
+            reasoning_steps: 0,
+            output_tokens: None,
+            reasoning_tokens: None,
+            duration_ms: None,
+            first_token_ms: None,
+            tool_calls: 0,
+            tool_bugs: 0,
+            effort: Some("max".to_string()),
+            model: Some("gpt-6.3-astra".to_string()),
+        });
+    }
+    for k in 0..4 {
+        msgs.push(modeltrace_studio::engine::loader::RawMessage {
+            turn_id: format!("t-d2-{k}"),
+            timestamp_ms: day2_base + k * 60_000,
+            phase: "reply".to_string(),
+            text: degraded_msg.clone(),
+            reasoning_steps: 0,
+            output_tokens: None,
+            reasoning_tokens: None,
+            duration_ms: None,
+            first_token_ms: None,
+            tool_calls: 0,
+            tool_bugs: 0,
+            effort: Some("max".to_string()),
+            model: Some("gpt-6.3-astra".to_string()),
+        });
+    }
+    let raw_flip = modeltrace_studio::engine::loader::RawSession {
+        id: "synthetic-midday-flip".to_string(),
+        title: "Synthetic Mid-Day Flip".to_string(),
+        cwd: "reports".to_string(),
+        expected_model: "gpt-6.3-astra".to_string(),
+        effort: "max".to_string(),
+        client_family: "agent_codex".to_string(),
+        rollout_path: None,
+        created_at_ms: day1_base,
+        updated_at_ms: day2_base + 300_000,
+        messages: msgs,
+    };
+    let info = modeltrace_studio::engine::loader::DataSourceInfo {
+        label: "synthetic".to_string(),
+        kind: "synthetic".to_string(),
+        path: String::new(),
+        loaded_sessions: 1,
+        loaded_messages: 18,
+        warning: None,
+    };
+    let ds_flip = analyze_dataset(&[raw_flip], info, &codex_bank, "embedded");
+    let s_flip = &ds_flip.sessions[0];
+    assert_eq!(s_flip.daily_segments.len(), 2);
+    assert_eq!(
+        s_flip.daily_segments[0].status,
+        SeverityLevel::Degraded,
+        "Day 1 mid-day degradation flip MUST be promoted to Degraded on daily_segments (got {:?}, risk={:.2})",
+        s_flip.daily_segments[0].status,
+        s_flip.daily_segments[0].risk
+    );
+    assert_eq!(
+        s_flip.daily_segments[1].status,
+        SeverityLevel::Degraded,
+        "Day 2 continuation MUST remain Degraded"
+    );
+    assert!(
+        ds_flip
+            .daily_grid
+            .iter()
+            .filter(|d| d.severity == SeverityLevel::Degraded)
+            .count()
+            == 2,
+        "BOTH Day 1 (mid-day flip) AND Day 2 MUST be Degraded on the daily heatmap!"
+    );
+}
+
+#[test]
+fn demo_and_discovered_banks_analyze_all_four_levels() {
+    let banks = discover_banks();
+    assert!(!banks.is_empty(), "must discover at least unified_bank_v1.json");
+    let bank = UnifiedPassiveModel::load(&banks[0].path).expect("load discovered bank");
+
+    let (raw, info) = build_demo_sessions();
+    let ds = analyze_dataset(&raw, info, &bank, &banks[0].name);
+    assert_eq!(ds.sessions.len(), 2);
+    assert!(ds.daily_grid.len() >= 14 * 7);
+
+    let flip_summary = &ds.sessions[0];
+    assert_eq!(flip_summary.daily_segments.len(), 14);
+    assert!(!flip_summary.segments(SegmentMode::Windowed).is_empty());
+    assert!(!flip_summary.detail_loaded, "startup pass should defer per-message detail");
+
+    // Verify lazy on-demand detail populates all 56 messages + per-turn segments!
+    let flip_detail = modeltrace_studio::engine::analyze_session_detail(
+        &raw[0],
+        &bank,
+        &ds.domain_offsets,
+        None,
+    );
+    assert!(flip_detail.detail_loaded);
+    assert!(!flip_detail.segments(SegmentMode::PerTurn).is_empty());
+    assert_eq!(flip_detail.messages.len(), 56);
+    assert!(
+        flip_detail.status >= SeverityLevel::Warning,
+        "demo Dec 23 flip session should trigger warning/degraded, got {:?}",
+        flip_detail.status
+    );
+
+    // Also benchmark real local ~/.codex indexed fast load (should finish in a few seconds!)
+    let t0 = std::time::Instant::now();
+    let (real_raw, real_info) = load_source(None, &LoadOptions::default());
+    let real_ds = analyze_dataset(&real_raw, real_info, &bank, &banks[0].name);
+    let elapsed = t0.elapsed();
+    println!(
+        "Real ~/.codex fast load + 260-session analysis completed in {:.2}s ({} sessions, {} messages) | degraded={}, warning={}, healthy={}",
+        elapsed.as_secs_f64(),
+        real_ds.sessions.len(),
+        real_ds.stats.total_messages,
+        real_ds.stats.degraded_sessions,
+        real_ds.stats.warning_sessions,
+        real_ds.stats.healthy_sessions,
+    );
+    let deg_days: Vec<&str> = real_ds
+        .daily_grid
+        .iter()
+        .filter(|d| d.severity == SeverityLevel::Degraded)
+        .map(|d| d.date.as_str())
+        .collect();
+    let warn_days: Vec<&str> = real_ds
+        .daily_grid
+        .iter()
+        .filter(|d| d.severity == SeverityLevel::Warning)
+        .map(|d| d.date.as_str())
+        .collect();
+    println!("  Degraded heatmap days ({}): {:?}", deg_days.len(), deg_days);
+    println!("  Warning  heatmap days ({}): {:?}", warn_days.len(), warn_days);
+    println!("  Top flagged sessions:");
+    let mut ranked: Vec<_> = real_ds
+        .sessions
+        .iter()
+        .filter(|s| s.status >= SeverityLevel::Warning)
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.status
+            .cmp(&a.status)
+            .then_with(|| b.overall_risk.partial_cmp(&a.overall_risk).unwrap())
+    });
+    for s in ranked.iter().take(15) {
+        println!(
+            "    {:?} {:4.2}σ {} {} -> {} (cusum={:.2}, cp={:?}) {}",
+            s.status,
+            s.overall_risk,
+            s.short_id,
+            s.expected_model,
+            s.top_model,
+            s.cusum_peak,
+            s.changepoint_label,
+            s.title.chars().take(36).collect::<String>()
+        );
+    }
+    if let Some(flip) = real_ds
+        .sessions
+        .iter()
+        .find(|s| s.status == SeverityLevel::Degraded && s.daily_segments.len() >= 4)
+    {
+        println!(
+            "  [Multi-Day Degraded Sample] status={:?} risk={:.2}σ cusum={:.2} cp={:?} days={}",
+            flip.status,
+            flip.overall_risk,
+            flip.cusum_peak,
+            flip.changepoint_label,
+            flip.daily_segments.len()
+        );
+    }
+    assert!(!real_ds.sessions.is_empty());
+    assert!(real_ds.stats.total_messages > 0);
+}

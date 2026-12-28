@@ -1,0 +1,13 @@
+[package]
+name = "wanxiang"
+version = "0.5.0"
+edition = "2024"
+
+[dependencies]
+wgpu = "0.19"
+winit = "0.30"
+taffy = "0.6"
+pollster = "0.3"
+bytemuck = { version = "1.14", features = ["derive"] }
+bitflags = "2"
+cosmic-text = "0.11"

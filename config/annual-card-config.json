@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "config_version": 1,
+  "updated_at": "2026-12-29",
+  "empty_tier": {
+    "id": 5,
+    "seal": "启程签",
+    "tag": "静待花开",
+    "keyword": "蓄势待发",
+    "summary_template": "暂未发现 {year} 年本地对话记录，可切换「全部记录」查看历史足迹",
+    "blessing": "2027 彩头：落笔生花，算力满格，开启高能新篇章",
+    "short_blessing": "2027 彩头：落笔生花，算力满格",
+    "tone": "muted_gold"
+  },
+  "tiers": [
+    {
+      "id": 0,
+      "max_degraded": 0,
+      "max_warning": 2,
+      "seal": "上上签",
+      "tag": "欧气满格",
+      "keyword": "满血欧皇",
+      "summary_template": "全年 {health_rate}% 稳定在线、未检出高危降智，模型把好状态都留给了你",
+      "blessing": "2027 彩头：算力常青，代码一把过，线上零故障",
+      "short_blessing": "2027 彩头：算力常青，代码一把过",
+      "tone": "jade_gold"
+    },
+    {
+      "id": 1,
+      "max_degraded": 0,
+      "seal": "上吉签",
+      "tag": "稳如泰山",
+      "keyword": "稳字当头",
+      "summary_template": "全年未检出高危降智，仅 {warning} 场对话有轻微波动，整体状态稳稳在线",
+      "blessing": "2027 彩头：稳步进阶，版本一次过，全年零回滚",
+      "short_blessing": "2027 彩头：稳步进阶，全年零回滚",
+      "tone": "warm_gold"
+    },
+    {
+      "id": 2,
+      "max_degraded": 2,
+      "max_degraded_rate": 0.04,
+      "seal": "吉运签",
+      "tag": "瑕不掩瑜",
+      "keyword": "有惊无险",
+      "summary_template": "{sessions} 场对话里仅 {degraded} 场疑似被悄悄降智，整体依然 {health_rate}% 稳稳在线",
+      "blessing": "2027 彩头：暗坑清零，次次真旗舰，一路顺风顺水",
+      "short_blessing": "2027 彩头：暗坑清零，次次真旗舰",
+      "tone": "cinnabar_gold"
+    },
+    {
+      "id": 3,
+      "max_degraded": 6,
+      "max_degraded_rate": 0.12,
+      "seal": "破局签",
+      "tag": "逢凶化吉",
+      "keyword": "逆风翻盘",
+      "summary_template": "全年检出 {degraded} 场对话疑似降智，整体仍保持 {health_rate}% 稳定在线",
+      "blessing": "2027 彩头：否极泰来，波动清零，来年全线起飞",
+      "short_blessing": "2027 彩头：否极泰来，全线起飞",
+      "tone": "amber_gold"
+    },
+    {
+      "id": 4,
+      "seal": "转运签",
+      "tag": "苦尽甘来",
+      "keyword": "渡劫飞升",
+      "summary_template": "全年检出 {degraded} 场疑似降智仍产出 {messages} 条对话，今年的坑都提前踩完了",
+      "blessing": "2027 彩头：万象更新，告别降智，从此一路开挂",
+      "short_blessing": "2027 彩头：万象更新，一路开挂",
+      "tone": "plum_gold"
+    }
+  ]
+}
