@@ -125,6 +125,7 @@ enum WindowInner {
     Real {
         window: Arc<Window>,
         close_requested: Arc<AtomicBool>,
+        surface_invalidated: Arc<AtomicBool>,
     },
     Headless {
         state: Arc<HeadlessState>,
@@ -143,11 +144,27 @@ impl WindowHandle {
     /// Wrap a newly created `winit` window.
     pub fn from_winit(window: Arc<Window>) -> Self {
         window.set_ime_allowed(true);
+        let surface_invalidated = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "windows")]
+        win32_install_surface_recovery_hook(&window, surface_invalidated.clone());
         Self {
             inner: WindowInner::Real {
                 window,
                 close_requested: Arc::new(AtomicBool::new(false)),
+                surface_invalidated,
             },
+        }
+    }
+
+    /// Consume any OS-level surface invalidation signal (Windows display topology change,
+    /// monitor power wake, session unlock, or DWM reset) so the runtime reconfigures the
+    /// swapchain on the upcoming paint pass.
+    pub(crate) fn take_surface_invalidated(&self) -> bool {
+        match &self.inner {
+            WindowInner::Real {
+                surface_invalidated, ..
+            } => surface_invalidated.swap(false, Ordering::AcqRel),
+            WindowInner::Headless { .. } => false,
         }
     }
 
@@ -440,6 +457,7 @@ impl WindowHandle {
             WindowInner::Real {
                 window,
                 close_requested,
+                ..
             } => {
                 close_requested.store(true, Ordering::Relaxed);
                 window.request_redraw();
@@ -633,12 +651,25 @@ pub fn create_window_with_options(
 #[cfg(target_os = "windows")]
 mod win32 {
     use std::ffi::c_void;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
 
     type HWND = *mut c_void;
     type HMONITOR = *mut c_void;
+    type HPOWERNOTIFY = *mut c_void;
     type BOOL = i32;
+    type SUBCLASSPROC = unsafe extern "system" fn(
+        hwnd: HWND,
+        u_msg: u32,
+        w_param: usize,
+        l_param: isize,
+        u_id_subclass: usize,
+        dw_ref_data: usize,
+    ) -> isize;
 
     const GWL_EXSTYLE: i32 = -20;
     const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
@@ -653,6 +684,54 @@ mod win32 {
     const SWP_HIDEWINDOW: u32 = 0x0080;
     const SWP_NOOWNERZORDER: u32 = 0x0200;
     const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
+
+    const WM_DISPLAYCHANGE: u32 = 0x007E;
+    const WM_NCDESTROY: u32 = 0x0082;
+    const WM_POWERBROADCAST: u32 = 0x0218;
+    const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+    const WM_DWMCOMPOSITIONCHANGED: u32 = 0x031E;
+
+    const PBT_APMRESUMESUSPEND: usize = 0x0007;
+    const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+    const PBT_POWERSETTINGCHANGE: usize = 0x8013;
+
+    const WTS_CONSOLE_CONNECT: usize = 0x1;
+    const WTS_REMOTE_CONNECT: usize = 0x3;
+    const WTS_SESSION_UNLOCK: usize = 0x8;
+    const NOTIFY_FOR_THIS_SESSION: u32 = 0;
+    const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0;
+    const SURFACE_RECOVERY_SUBCLASS_ID: usize = 0x5758_5352;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct GUID {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // GUID_CONSOLE_DISPLAY_STATE: {6FE69556-704A-47A0-8F24-C28D936FDA47}
+    // Data: 0 = display off, 1 = display on, 2 = display dimmed.
+    const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID {
+        data1: 0x6FE6_9556,
+        data2: 0x704A,
+        data3: 0x47A0,
+        data4: [0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47],
+    };
+
+    #[repr(C)]
+    struct POWERBROADCAST_SETTING {
+        power_setting: GUID,
+        data_length: u32,
+        data: [u8; 1],
+    }
+
+    struct SurfaceRecoveryHook {
+        invalidated: Arc<AtomicBool>,
+        power_notify: HPOWERNOTIFY,
+        wts_registered: bool,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -693,6 +772,124 @@ mod win32 {
         ) -> BOOL;
         fn MonitorFromPoint(pt: POINT, flags: u32) -> HMONITOR;
         fn GetMonitorInfoW(hmonitor: HMONITOR, lpmi: *mut MONITORINFO) -> BOOL;
+        fn InvalidateRect(hwnd: HWND, lp_rect: *const RECT, b_erase: BOOL) -> BOOL;
+        fn RegisterPowerSettingNotification(
+            h_recipient: HWND,
+            power_setting_guid: *const GUID,
+            flags: u32,
+        ) -> HPOWERNOTIFY;
+        fn UnregisterPowerSettingNotification(handle: HPOWERNOTIFY) -> BOOL;
+    }
+
+    #[link(name = "comctl32")]
+    unsafe extern "system" {
+        fn SetWindowSubclass(
+            hwnd: HWND,
+            pfn_subclass: SUBCLASSPROC,
+            u_id_subclass: usize,
+            dw_ref_data: usize,
+        ) -> BOOL;
+        fn DefSubclassProc(hwnd: HWND, u_msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn RemoveWindowSubclass(
+            hwnd: HWND,
+            pfn_subclass: SUBCLASSPROC,
+            u_id_subclass: usize,
+        ) -> BOOL;
+    }
+
+    #[link(name = "wtsapi32")]
+    unsafe extern "system" {
+        fn WTSRegisterSessionNotification(hwnd: HWND, dw_flags: u32) -> BOOL;
+        fn WTSUnRegisterSessionNotification(hwnd: HWND) -> BOOL;
+    }
+
+    unsafe extern "system" fn surface_recovery_subclass_proc(
+        hwnd: HWND,
+        u_msg: u32,
+        w_param: usize,
+        l_param: isize,
+        u_id_subclass: usize,
+        dw_ref_data: usize,
+    ) -> isize {
+        if u_msg == WM_NCDESTROY {
+            unsafe {
+                let _ = RemoveWindowSubclass(hwnd, surface_recovery_subclass_proc, u_id_subclass);
+                if dw_ref_data != 0 {
+                    let state = Box::from_raw(dw_ref_data as *mut SurfaceRecoveryHook);
+                    if state.wts_registered {
+                        let _ = WTSUnRegisterSessionNotification(hwnd);
+                    }
+                    if !state.power_notify.is_null() {
+                        let _ = UnregisterPowerSettingNotification(state.power_notify);
+                    }
+                }
+                return DefSubclassProc(hwnd, u_msg, w_param, l_param);
+            }
+        }
+
+        let should_recover = match u_msg {
+            WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED => true,
+            WM_WTSSESSION_CHANGE => matches!(
+                w_param,
+                WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT | WTS_SESSION_UNLOCK
+            ),
+            WM_POWERBROADCAST => match w_param {
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => true,
+                PBT_POWERSETTINGCHANGE if l_param != 0 => unsafe {
+                    let pbs = &*(l_param as *const POWERBROADCAST_SETTING);
+                    pbs.power_setting == GUID_CONSOLE_DISPLAY_STATE
+                        && pbs.data_length >= 1
+                        && pbs.data[0] != 0
+                },
+                _ => false,
+            },
+            _ => false,
+        };
+
+        if should_recover && dw_ref_data != 0 {
+            unsafe {
+                let state = &*(dw_ref_data as *const SurfaceRecoveryHook);
+                state.invalidated.store(true, Ordering::Release);
+                let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+        }
+
+        unsafe { DefSubclassProc(hwnd, u_msg, w_param, l_param) }
+    }
+
+    pub(super) fn install_surface_recovery_hook(window: &Window, invalidated: Arc<AtomicBool>) {
+        let Some(hwnd) = window_hwnd(window) else {
+            return;
+        };
+        unsafe {
+            let wts_registered = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
+            let power_notify = RegisterPowerSettingNotification(
+                hwnd,
+                &GUID_CONSOLE_DISPLAY_STATE,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            );
+            let state = Box::new(SurfaceRecoveryHook {
+                invalidated,
+                power_notify,
+                wts_registered,
+            });
+            let raw = Box::into_raw(state);
+            let ok = SetWindowSubclass(
+                hwnd,
+                surface_recovery_subclass_proc,
+                SURFACE_RECOVERY_SUBCLASS_ID,
+                raw as usize,
+            );
+            if ok == 0 {
+                let state = Box::from_raw(raw);
+                if state.wts_registered {
+                    let _ = WTSUnRegisterSessionNotification(hwnd);
+                }
+                if !state.power_notify.is_null() {
+                    let _ = UnregisterPowerSettingNotification(state.power_notify);
+                }
+            }
+        }
     }
 
     #[link(name = "dwmapi")]
@@ -821,6 +1018,7 @@ mod win32 {
 #[cfg(target_os = "windows")]
 use win32::{
     configure_floating_styles as win32_configure_floating_styles, hide as win32_hide,
+    install_surface_recovery_hook as win32_install_surface_recovery_hook,
     primary_work_area as win32_primary_work_area, set_dark_titlebar as win32_set_dark_titlebar,
     show_no_activate as win32_show_no_activate,
 };

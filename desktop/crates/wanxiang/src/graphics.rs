@@ -162,6 +162,46 @@ pub struct GpuContext {
     glass_targets: Option<GlassTargets>,
 }
 
+/// Prefer the desktop-compositor integrated GPU (LowPower) for 2D UI apps so Windows
+/// hybrid/Optimus systems do not sleep a discrete GPU into D3cold on idle and drop
+/// the swapchain. Fall back to HighPerformance, then optionally software rasterizer.
+async fn request_best_adapter(
+    instance: &wgpu::Instance,
+    surface: &wgpu::Surface<'static>,
+    allow_software: bool,
+) -> Option<wgpu::Adapter> {
+    if let Some(a) = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(surface),
+            force_fallback_adapter: false,
+        })
+        .await
+    {
+        return Some(a);
+    }
+    if let Some(a) = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(surface),
+            force_fallback_adapter: false,
+        })
+        .await
+    {
+        return Some(a);
+    }
+    if allow_software {
+        return instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: Some(surface),
+                force_fallback_adapter: true,
+            })
+            .await;
+    }
+    None
+}
+
 impl GpuContext {
     pub async fn new(window: Arc<Window>, atlas: &GlyphAtlas) -> Self {
         Self::new_with_options(window, atlas, false).await
@@ -174,28 +214,50 @@ impl GpuContext {
     ) -> Self {
         let size = window.inner_size();
 
-        let instance = wgpu::Instance::default();
-        let surface = instance
-            .create_surface(window)
-            .expect("failed to create surface");
+        // On Windows, prefer native Direct3D 12 (DXGI) over Vulkan so 2D UI apps avoid
+        // third-party Vulkan implicit hook layers (e.g. OBS/overlay hooks) and Intel/
+        // virtual-display Vulkan WSI black-screen glitches after lock or monitor sleep.
+        // Still respect WGPU_BACKEND if explicitly set, and fall back to Backends::PRIMARY.
+        let env_backends = wgpu::util::backend_bits_from_env();
+        let preferred_backends = env_backends.unwrap_or_else(|| {
+            #[cfg(target_os = "windows")]
+            {
+                wgpu::Backends::DX12
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                wgpu::Backends::PRIMARY
+            }
+        });
 
-        let adapter = match instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-            })
-            .await
-        {
-            Some(a) => a,
-            None => instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::LowPower,
-                    compatible_surface: Some(&surface),
-                    force_fallback_adapter: true,
-                })
-                .await
-                .expect("failed to find GPU or software fallback adapter"),
+        let (surface, adapter) = {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: preferred_backends,
+                ..Default::default()
+            });
+            let can_fallback_to_primary =
+                env_backends.is_none() && preferred_backends != wgpu::Backends::PRIMARY;
+            let mut chosen: Option<(wgpu::Surface<'static>, wgpu::Adapter)> = None;
+            if let Ok(surface) = instance.create_surface(window.clone()) {
+                if let Some(adapter) =
+                    request_best_adapter(&instance, &surface, !can_fallback_to_primary).await
+                {
+                    chosen = Some((surface, adapter));
+                }
+            }
+            if let Some(pair) = chosen {
+                pair
+            } else {
+                let fallback_instance = wgpu::Instance::default();
+                let fallback_surface = fallback_instance
+                    .create_surface(window)
+                    .expect("failed to create surface");
+                let fallback_adapter =
+                    request_best_adapter(&fallback_instance, &fallback_surface, true)
+                        .await
+                        .expect("failed to find GPU or software fallback adapter");
+                (fallback_surface, fallback_adapter)
+            }
         };
 
         let (device, queue) = adapter
@@ -384,6 +446,15 @@ impl GpuContext {
         }
     }
 
+    /// Re-configure the DXGI/Vulkan/Metal swapchain at the current non-zero size
+    /// (e.g. after monitor sleep, lock screen, virtual display switch, or DWM discard).
+    pub fn reconfigure(&mut self) {
+        if self.size.width > 0 && self.size.height > 0 {
+            self.surface.configure(&self.device, &self.config);
+            self.glass_targets = None;
+        }
+    }
+
     fn sync_atlas(&mut self, atlas: &mut GlyphAtlas) {
         let dims = (atlas.width(), atlas.height());
         let needs_recreate = dims != self.atlas_size || atlas.version() != self.atlas_version;
@@ -562,7 +633,22 @@ impl GpuContext {
             );
         }
 
-        let output = self.surface.get_current_texture()?;
+        // Acquire the swapchain texture with synchronous 1-shot recovery on
+        // suboptimal/lost/outdated surfaces (prevents presenting an unrendered black
+        // swapchain after Windows screen lock, display sleep, minimize, or DWM reset).
+        let output = match self.surface.get_current_texture() {
+            Ok(tex) if !tex.suboptimal => tex,
+            Ok(tex) => {
+                drop(tex);
+                self.reconfigure();
+                self.surface.get_current_texture()?
+            }
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.reconfigure();
+                self.surface.get_current_texture()?
+            }
+            Err(err) => return Err(err),
+        };
         let surface_view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());

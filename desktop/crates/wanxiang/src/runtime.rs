@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pollster::block_on;
 use taffy::prelude::*;
@@ -33,6 +33,116 @@ use crate::{
     widget::{render_widget_tree, Widget, WidgetContext, WidgetTree},
     window::{create_window, create_window_with_options, WindowHandle, WindowIcon, WindowOptions},
 };
+
+/// Tracks OS window visibility, idle presentation age, and bounded swapchain recovery
+/// so Windows DXGI Flip-Model / DWM surfaces never linger black after screen lock,
+/// display sleep, virtual-display switches, or minimize/restore.
+#[derive(Clone, Debug)]
+struct SurfaceLifecycle {
+    was_occluded_or_minimized: bool,
+    needs_reconfigure: bool,
+    retry_count: u8,
+    retry_deadline: Option<Instant>,
+    last_present: Instant,
+}
+
+impl SurfaceLifecycle {
+    const IDLE_RECONFIGURE_THRESHOLD: Duration = Duration::from_secs(10);
+    const MAX_SURFACE_RETRIES: u8 = 6;
+
+    fn new(now: Instant) -> Self {
+        Self {
+            was_occluded_or_minimized: false,
+            needs_reconfigure: false,
+            retry_count: 0,
+            retry_deadline: None,
+            last_present: now,
+        }
+    }
+
+    fn on_resumed(&mut self) -> bool {
+        self.needs_reconfigure = true;
+        true
+    }
+
+    fn on_occluded(&mut self, occluded: bool) -> bool {
+        if occluded {
+            self.was_occluded_or_minimized = true;
+            false
+        } else {
+            self.was_occluded_or_minimized = false;
+            self.needs_reconfigure = true;
+            true
+        }
+    }
+
+    fn on_focused(&mut self, focused: bool, now: Instant) -> bool {
+        if !focused {
+            return false;
+        }
+        if self.was_occluded_or_minimized
+            || now.saturating_duration_since(self.last_present) >= Self::IDLE_RECONFIGURE_THRESHOLD
+        {
+            self.was_occluded_or_minimized = false;
+            self.needs_reconfigure = true;
+        }
+        true
+    }
+
+    fn on_cursor_entered(&mut self, now: Instant) -> bool {
+        if self.was_occluded_or_minimized
+            || now.saturating_duration_since(self.last_present) >= Self::IDLE_RECONFIGURE_THRESHOLD
+        {
+            self.was_occluded_or_minimized = false;
+            self.needs_reconfigure = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` when resized to a valid non-zero surface; `false` when minimized (`0x0`).
+    fn on_resized(&mut self, width: u32, height: u32) -> bool {
+        if width == 0 || height == 0 {
+            self.was_occluded_or_minimized = true;
+            false
+        } else {
+            self.was_occluded_or_minimized = false;
+            self.needs_reconfigure = false;
+            true
+        }
+    }
+
+    fn on_present_ok(&mut self, now: Instant) {
+        self.retry_count = 0;
+        self.retry_deadline = None;
+        self.last_present = now;
+    }
+
+    fn on_surface_error(&mut self, now: Instant) -> bool {
+        const BACKOFF_MS: [u64; 6] = [50, 100, 200, 400, 600, 800];
+        self.needs_reconfigure = true;
+        if self.retry_count < Self::MAX_SURFACE_RETRIES {
+            let idx = (self.retry_count as usize).min(BACKOFF_MS.len() - 1);
+            self.retry_count = self.retry_count.saturating_add(1);
+            self.retry_deadline = Some(now + Duration::from_millis(BACKOFF_MS[idx]));
+            true
+        } else {
+            self.retry_deadline = None;
+            false
+        }
+    }
+
+    fn poll_retry_deadline(&mut self, now: Instant) -> bool {
+        if let Some(deadline) = self.retry_deadline {
+            if now >= deadline {
+                self.retry_deadline = None;
+                return true;
+            }
+        }
+        false
+    }
+}
 
 /// Context passed to an application's root builder closure.
 pub struct AppContext {
@@ -408,6 +518,7 @@ where
         ui_update_host: UiUpdateHost,
         layout_initialized: bool,
         last_frame_time: Instant,
+        surface_lifecycle: SurfaceLifecycle,
         metrics: FrameMetrics,
         debug_overlay: DebugOverlay,
     }
@@ -418,7 +529,10 @@ where
         F: FnOnce(&AppContext) -> V,
     {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-            if self.state.is_some() {
+            if let Some(app) = self.state.as_mut() {
+                if app.surface_lifecycle.on_resumed() {
+                    app.window.request_redraw();
+                }
                 return;
             }
             let Some(build) = self.build.take() else {
@@ -547,9 +661,25 @@ where
                 ui_update_host,
                 layout_initialized,
                 last_frame_time: Instant::now(),
+                surface_lifecycle: SurfaceLifecycle::new(Instant::now()),
                 metrics: FrameMetrics::default(),
                 debug_overlay: DebugOverlay::new(self.config.debug_overlay),
             });
+        }
+
+        fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+            let Some(app) = self.state.as_mut() else {
+                return;
+            };
+            let now = Instant::now();
+            if app.surface_lifecycle.poll_retry_deadline(now) {
+                app.window.request_redraw();
+            }
+            if let Some(deadline) = app.surface_lifecycle.retry_deadline {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            } else {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
         }
 
         fn window_event(
@@ -569,18 +699,44 @@ where
 
             match event {
                 WindowEvent::CloseRequested => event_loop.exit(),
+                WindowEvent::Occluded(occluded) => {
+                    if app.surface_lifecycle.on_occluded(occluded) {
+                        app.window.request_redraw();
+                    }
+                }
+                WindowEvent::Moved(_) => {
+                    app.window.request_redraw();
+                }
                 WindowEvent::Resized(new_size) => {
-                    app.gpu.resize(new_size);
-                    app.ui_update_host.request_relayout();
+                    if app.surface_lifecycle.on_resized(new_size.width, new_size.height) {
+                        app.gpu.resize(new_size);
+                        app.ui_update_host.request_relayout();
+                        app.window.request_redraw();
+                    }
                 }
                 WindowEvent::ScaleFactorChanged { .. } => {
-                    app.gpu.resize(app.window.inner_size());
-                    app.ui_update_host.request_relayout();
+                    let cur_size = app.window.inner_size();
+                    if app.surface_lifecycle.on_resized(cur_size.width, cur_size.height) {
+                        app.gpu.resize(cur_size);
+                        app.ui_update_host.request_relayout();
+                        app.window.request_redraw();
+                    }
                 }
                 WindowEvent::RedrawRequested => {
                     let cur_size = app.window.inner_size();
-                    if cur_size.width > 0 && cur_size.height > 0 && cur_size != app.gpu.size() {
+                    if cur_size.width == 0 || cur_size.height == 0 {
+                        app.surface_lifecycle.on_resized(0, 0);
+                        return;
+                    }
+                    if app.window.take_surface_invalidated() {
+                        app.surface_lifecycle.needs_reconfigure = true;
+                    }
+                    if cur_size != app.gpu.size() {
                         app.gpu.resize(cur_size);
+                        app.surface_lifecycle.needs_reconfigure = false;
+                    } else if app.surface_lifecycle.needs_reconfigure {
+                        app.gpu.reconfigure();
+                        app.surface_lifecycle.needs_reconfigure = false;
                     }
                     let frame_start = Instant::now();
                     let dt = frame_start
@@ -688,15 +844,20 @@ where
 
                     let t_gpu = Instant::now();
                     match app.gpu.render(&app.scene, app.text_system.atlas_mut()) {
-                        Ok(()) => {}
-                        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                        Ok(()) => {
+                            app.surface_lifecycle.on_present_ok(Instant::now());
+                        }
+                        Err(
+                            wgpu::SurfaceError::Lost
+                            | wgpu::SurfaceError::Outdated
+                            | wgpu::SurfaceError::Timeout,
+                        ) => {
                             app.gpu.resize(app.window.inner_size());
-                            app.window.request_redraw();
+                            // Schedule bounded backoff via `about_to_wait` (`ControlFlow::WaitUntil`)
+                            // instead of hammering immediate redraws while the display adapter wakes.
+                            let _ = app.surface_lifecycle.on_surface_error(Instant::now());
                         }
                         Err(wgpu::SurfaceError::OutOfMemory) => event_loop.exit(),
-                        Err(wgpu::SurfaceError::Timeout) => {
-                            app.window.request_redraw();
-                        }
                     }
                     app.metrics.gpu_ms = t_gpu.elapsed().as_secs_f32() * 1000.0;
                     app.metrics.total_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
@@ -706,6 +867,20 @@ where
                     }
                 }
                 other => {
+                    let now = Instant::now();
+                    match &other {
+                        WindowEvent::Focused(focused) => {
+                            if app.surface_lifecycle.on_focused(*focused, now) {
+                                app.window.request_redraw();
+                            }
+                        }
+                        WindowEvent::CursorEntered { .. } => {
+                            if app.surface_lifecycle.on_cursor_entered(now) {
+                                app.window.request_redraw();
+                            }
+                        }
+                        _ => {}
+                    }
                     let scale = app.window.scale_factor();
                     let events = map_window_event(&other, &mut app.input_state, scale);
                     for ui_event in events {
@@ -862,6 +1037,7 @@ where
         last_frame_time: Instant,
         last_content_size: Option<(f32, f32)>,
         wakeup_deadline: Option<Instant>,
+        surface_lifecycle: SurfaceLifecycle,
         still_animating: bool,
         exit_requested: bool,
         metrics: FrameMetrics,
@@ -901,7 +1077,10 @@ where
         for HostedRunner<M, A>
     {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-            if self.state.is_some() {
+            if let Some(app) = self.state.as_mut() {
+                if app.surface_lifecycle.on_resumed() {
+                    app.window.request_redraw();
+                }
                 return;
             }
             let Some(mut handler) = self.pending_app.take() else {
@@ -1028,6 +1207,7 @@ where
                 last_frame_time: Instant::now(),
                 last_content_size: None,
                 wakeup_deadline: None,
+                surface_lifecycle: SurfaceLifecycle::new(Instant::now()),
                 still_animating: false,
                 exit_requested: false,
                 metrics: FrameMetrics::default(),
@@ -1071,6 +1251,9 @@ where
             };
 
             let now = Instant::now();
+            if app.surface_lifecycle.poll_retry_deadline(now) {
+                app.window.request_redraw();
+            }
             if let Some(deadline) = app.wakeup_deadline {
                 if now >= deadline {
                     app.wakeup_deadline = None;
@@ -1083,10 +1266,14 @@ where
                 }
             }
 
+            let next_deadline = match (app.wakeup_deadline, app.surface_lifecycle.retry_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             if app.still_animating {
                 app.window.request_redraw();
                 event_loop.set_control_flow(ControlFlow::Wait);
-            } else if let Some(deadline) = app.wakeup_deadline {
+            } else if let Some(deadline) = next_deadline {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
             } else {
                 event_loop.set_control_flow(ControlFlow::Wait);
@@ -1110,18 +1297,44 @@ where
 
             match event {
                 WindowEvent::CloseRequested => event_loop.exit(),
+                WindowEvent::Occluded(occluded) => {
+                    if app.surface_lifecycle.on_occluded(occluded) {
+                        app.window.request_redraw();
+                    }
+                }
+                WindowEvent::Moved(_) => {
+                    app.window.request_redraw();
+                }
                 WindowEvent::Resized(new_size) => {
-                    app.gpu.resize(new_size);
-                    app.ui_update_host.request_relayout();
+                    if app.surface_lifecycle.on_resized(new_size.width, new_size.height) {
+                        app.gpu.resize(new_size);
+                        app.ui_update_host.request_relayout();
+                        app.window.request_redraw();
+                    }
                 }
                 WindowEvent::ScaleFactorChanged { .. } => {
-                    app.gpu.resize(app.window.inner_size());
-                    app.ui_update_host.request_relayout();
+                    let cur_size = app.window.inner_size();
+                    if app.surface_lifecycle.on_resized(cur_size.width, cur_size.height) {
+                        app.gpu.resize(cur_size);
+                        app.ui_update_host.request_relayout();
+                        app.window.request_redraw();
+                    }
                 }
                 WindowEvent::RedrawRequested => {
                     let cur_size = app.window.inner_size();
-                    if cur_size.width > 0 && cur_size.height > 0 && cur_size != app.gpu.size() {
+                    if cur_size.width == 0 || cur_size.height == 0 {
+                        app.surface_lifecycle.on_resized(0, 0);
+                        return;
+                    }
+                    if app.window.take_surface_invalidated() {
+                        app.surface_lifecycle.needs_reconfigure = true;
+                    }
+                    if cur_size != app.gpu.size() {
                         app.gpu.resize(cur_size);
+                        app.surface_lifecycle.needs_reconfigure = false;
+                    } else if app.surface_lifecycle.needs_reconfigure {
+                        app.gpu.reconfigure();
+                        app.surface_lifecycle.needs_reconfigure = false;
                     }
                     let frame_start = Instant::now();
                     let dt = frame_start
@@ -1228,15 +1441,20 @@ where
                     }
 
                     match app.gpu.render(&app.scene, app.text_system.atlas_mut()) {
-                        Ok(()) => {}
-                        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                        Ok(()) => {
+                            app.surface_lifecycle.on_present_ok(Instant::now());
+                        }
+                        Err(
+                            wgpu::SurfaceError::Lost
+                            | wgpu::SurfaceError::Outdated
+                            | wgpu::SurfaceError::Timeout,
+                        ) => {
                             app.gpu.resize(app.window.inner_size());
-                            app.window.request_redraw();
+                            // Schedule bounded backoff via `about_to_wait` (`ControlFlow::WaitUntil`)
+                            // instead of hammering immediate redraws while the display adapter wakes.
+                            let _ = app.surface_lifecycle.on_surface_error(Instant::now());
                         }
                         Err(wgpu::SurfaceError::OutOfMemory) => event_loop.exit(),
-                        Err(wgpu::SurfaceError::Timeout) => {
-                            app.window.request_redraw();
-                        }
                     }
 
                     if app.still_animating {
@@ -1244,6 +1462,20 @@ where
                     }
                 }
                 other => {
+                    let now = Instant::now();
+                    match &other {
+                        WindowEvent::Focused(focused) => {
+                            if app.surface_lifecycle.on_focused(*focused, now) {
+                                app.window.request_redraw();
+                            }
+                        }
+                        WindowEvent::CursorEntered { .. } => {
+                            if app.surface_lifecycle.on_cursor_entered(now) {
+                                app.window.request_redraw();
+                            }
+                        }
+                        _ => {}
+                    }
                     let scale = app.window.scale_factor();
                     let events = map_window_event(&other, &mut app.input_state, scale);
                     for ui_event in events {
@@ -1721,5 +1953,60 @@ impl TestHarness {
         )?;
         let png = crate::graphics::encode_rgba_png(phys.width, phys.height, &rgba);
         std::fs::write(path, png).map_err(|e| format!("failed to write png: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod surface_lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn occluded_and_idle_focus_trigger_surface_reconfigure_and_redraw() {
+        let t0 = Instant::now();
+        let mut lc = SurfaceLifecycle::new(t0);
+
+        // Minimize (0x0) must skip relayout and mark occluded
+        assert!(!lc.on_resized(0, 0));
+        assert!(lc.was_occluded_or_minimized);
+
+        // Restore via Occluded(false) requests reconfigure + redraw
+        assert!(lc.on_occluded(false));
+        assert!(lc.needs_reconfigure);
+        assert!(!lc.was_occluded_or_minimized);
+
+        // Healthy present clears flags
+        lc.needs_reconfigure = false;
+        lc.on_present_ok(t0);
+
+        // Sitting idle beyond threshold and regaining focus or pointer entry forces reconfigure + redraw
+        let t_idle = t0 + Duration::from_secs(30);
+        assert!(lc.on_focused(true, t_idle));
+        assert!(lc.needs_reconfigure);
+
+        lc.needs_reconfigure = false;
+        lc.on_present_ok(t_idle);
+        assert!(!lc.on_cursor_entered(t_idle + Duration::from_secs(1)));
+        assert!(lc.on_cursor_entered(t_idle + Duration::from_secs(20)));
+        assert!(lc.needs_reconfigure);
+    }
+
+    #[test]
+    fn surface_error_backoff_is_bounded_and_resets_on_present_ok() {
+        let t0 = Instant::now();
+        let mut lc = SurfaceLifecycle::new(t0);
+        for i in 1..=SurfaceLifecycle::MAX_SURFACE_RETRIES {
+            assert!(lc.on_surface_error(t0));
+            assert_eq!(lc.retry_count, i);
+            assert!(lc.retry_deadline.is_some());
+        }
+        // Must stop scheduling unbounded retries after max attempts
+        assert!(!lc.on_surface_error(t0));
+        assert!(lc.retry_deadline.is_none());
+
+        // Successful present resets retry budget completely
+        lc.on_present_ok(t0 + Duration::from_secs(1));
+        assert_eq!(lc.retry_count, 0);
+        assert!(lc.on_surface_error(t0 + Duration::from_secs(2)));
+        assert!(lc.poll_retry_deadline(t0 + Duration::from_secs(3)));
     }
 }
