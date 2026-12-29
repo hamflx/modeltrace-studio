@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>原生 GPU 加速的 AI 模型被动指纹与降智诊断工作室 · 2026 年度典藏签卡</strong>
+  <strong>本地离线的 AI 模型被动指纹与降智诊断工具 · 2026 年度典藏签卡</strong>
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 
 ---
 
-**ModelTrace Studio** 基于原生 Rust GPU 图形引擎（`wgpu` + `wanxiang`）与四维统一被动指纹模型（4D Unified-NAP）打造。无需发送任何探测提示词、**绝不上传任何对话原文**，100% 本地只读解析历史生成文本、思考遥测与工具调用稳定性，帮你精准定位暗中降智与静默路由切换。
+**ModelTrace Studio** 是一款基于 Rust 原生桌面客户端与四维统一被动指纹模型（4D Unified-NAP）打造的离线诊断工具。无需发送任何探测提示词、**绝不上传任何对话原文**，100% 本地纯 CPU 只读解析历史生成文本、思考遥测与工具调用稳定性，帮你精准定位暗中降智与静默路由切换。
 
 <p align="center">
   <img src="promo/promo_01_workspace_light.png" alt="ModelTrace Studio 浅色工作台全景" width="100%" />
@@ -46,8 +46,9 @@
 
 前往 **[GitHub Releases](https://github.com/hamflx/modeltrace-studio/releases)** 下载对应平台的单文件绿色便携版（开箱即用，无需安装运行时）：
 
-- **Windows (x86_64)**：`modeltrace-studio-v1.0.0-windows-x86_64.exe`（双击即运行）
-- **macOS / Linux**：详见 Releases 或参考下方源码编译
+- **Windows (x86_64)**：`modeltrace-studio-*-windows-x86_64.exe`（双击即运行）
+- **macOS (Apple Silicon)**：`modeltrace-studio-*-macos-arm64.tar.gz`
+- **Linux (x86_64)**：`modeltrace-studio-*-linux-x86_64.tar.gz`
 
 默认自动只读扫描本地 `~/.codex` 会话记录（若未检测到本地数据，则自动进入内置演示模式）；也支持通过命令行传入自定义目录或 JSONL 文件：
 
