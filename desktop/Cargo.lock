@@ -2371,7 +2371,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wanxiang"
-version = "0.5.0"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be7be0b48f541f795adb148184c6dc56875255a47a8a953df73f6a49f211f5c7"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",

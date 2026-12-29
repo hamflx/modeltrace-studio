@@ -90,7 +90,7 @@ modeltrace-studio path/to/sessions.jsonl
 
 ### 1. 桌面客户端（Rust `>= 1.85`, 2024 Edition）
 
-仓库已内置自包含的 `wanxiang` 核心图形库与预训练统计指纹库，无需外部私有依赖即可直接构建：
+仓库桌面端依赖已发布至 crates.io 的 [`wanxiang`](https://crates.io/crates/wanxiang) 核心图形库并内置预训练统计指纹库，无需外部私有依赖即可直接构建：
 
 ```bash
 cd desktop
