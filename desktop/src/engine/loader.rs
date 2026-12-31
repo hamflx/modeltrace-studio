@@ -1175,7 +1175,7 @@ pub fn load_codex_dir(codex_dir: &Path, opts: &LoadOptions) -> Result<(Vec<RawSe
             Some(clean_windows_path(&m.rollout_path).to_string_lossy().to_string())
         };
         let needs_rollout_recovery = rp.as_deref().and_then(resolve_rollout_path).filter(|resolved| {
-            if messages.is_empty() || m.updated_at_ms > db_last_ts + 5 * 60_000 {
+            if messages.is_empty() || m.updated_at_ms > db_last_ts + 45_000 {
                 return true;
             }
             // For active uncompressed `.jsonl` rollouts (e.g. rotated via `edit_user_message`),
@@ -1192,7 +1192,7 @@ pub fn load_codex_dir(codex_dir: &Path, opts: &LoadOptions) -> Result<(Vec<RawSe
                     .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
-                return mtime_ms > db_last_ts + 5 * 60_000;
+                return mtime_ms > db_last_ts + 45_000;
             }
             false
         });

@@ -1003,11 +1003,16 @@ fn analyze_single_session_with_days(
 
     // Aggregate session-level peak & changepoint from primary segmentation
     // (Use daily segments if multi-day >= 3 days, else windowed segments)
-    let primary_segs = if daily_segments.len() >= 3 {
+    let using_daily_primary = daily_segments.len() >= 3;
+    let primary_segs = if using_daily_primary {
         &daily_segments
     } else {
         &window_segments
     };
+    let scored_primary_count = primary_segs
+        .iter()
+        .filter(|s| s.status != SeverityLevel::NoData)
+        .count();
     let peak_seg_risk = primary_segs
         .iter()
         .map(|s| s.risk)
@@ -1016,10 +1021,6 @@ fn analyze_single_session_with_days(
         .iter()
         .map(|s| s.cusum)
         .fold(0.0f64, f64::max);
-    let changepoint_label = primary_segs
-        .iter()
-        .find(|s| s.cusum >= 5.5 || s.status == SeverityLevel::Degraded)
-        .map(|s| s.label.clone());
 
     // Filter out a single isolated foreign-language segment (e.g. one English checklist block
     // inside a healthy 28k-char Chinese session) from falsely promoting the entire session.
@@ -1031,18 +1032,36 @@ fn analyze_single_session_with_days(
     let seg_eligible = |s: &SegmentAnalysis| -> bool {
         !(sess_healthy_dom && s.lang != sess_lang && foreign_warn_cnt <= 1)
     };
+    // When primary segmentation is multi-window (`!using_daily_primary && scored_primary_count >= 3`),
+    // require the exact same adjacent-corroboration or unrecovered-cliff confirmation used by
+    // `promote_confirmed_intraday_flips` so one isolated mid-day blip surrounded by healthy
+    // windows never triggers a false session-level Degraded alarm.
+    let is_confirmed_primary_deg = |idx: usize, s: &SegmentAnalysis| -> bool {
+        if !seg_eligible(s) || s.status != SeverityLevel::Degraded {
+            return false;
+        }
+        if using_daily_primary || scored_primary_count <= 2 {
+            true
+        } else {
+            is_confirmed_degraded_window(&window_segments, idx)
+        }
+    };
 
-    let n_deg_segs = primary_segs
+    let n_raw_deg_segs = primary_segs
         .iter()
         .filter(|s| seg_eligible(s) && s.status == SeverityLevel::Degraded)
+        .count();
+    let n_confirmed_deg_segs = primary_segs
+        .iter()
+        .enumerate()
+        .filter(|&(idx, s)| is_confirmed_primary_deg(idx, s))
         .count();
     let n_warn_segs = primary_segs
         .iter()
         .filter(|s| seg_eligible(s) && s.status >= SeverityLevel::Warning)
         .count();
-    let has_strong_deg_seg = primary_segs.iter().any(|s| {
-        seg_eligible(s)
-            && s.status == SeverityLevel::Degraded
+    let has_strong_deg_seg = primary_segs.iter().enumerate().any(|(idx, s)| {
+        is_confirmed_primary_deg(idx, s)
             && s.risk >= 3.8
             && s.text_chars >= 600
             && s.deficit >= 0.18
@@ -1101,13 +1120,6 @@ fn analyze_single_session_with_days(
         }
         prev_win_model = Some(ws.expected_model.as_str());
     }
-    let changepoint_label = changepoint_label.or_else(|| {
-        if max_consecutive_win_deg >= 2 {
-            win_flip_label
-        } else {
-            None
-        }
-    });
 
     // Multi-evidence session status: prevents tiny 1-msg snippets or 1 isolated noisy chunk out of
     // 20-40 healthy segments from spamming false alarms while keeping sharp flip detection!
@@ -1119,15 +1131,42 @@ fn analyze_single_session_with_days(
     {
         session_status = SeverityLevel::Mild;
     }
-    if cusum_peak >= 5.5 || n_deg_segs >= 2 || has_strong_deg_seg || max_consecutive_win_deg >= 2 {
+    if cusum_peak >= 5.5
+        || n_confirmed_deg_segs >= 2
+        || has_strong_deg_seg
+        || max_consecutive_win_deg >= 2
+    {
         session_status = session_status.max(SeverityLevel::Degraded);
-    } else if n_deg_segs >= 1
+    } else if n_confirmed_deg_segs >= 1
+        || n_raw_deg_segs >= 2
         || max_consecutive_warn >= 2
         || cusum_peak >= 4.2
         || (max_win_cusum >= 5.5 && n_warn_segs >= 1)
     {
         session_status = session_status.max(SeverityLevel::Warning);
     }
+    let changepoint_label = if session_status == SeverityLevel::Degraded {
+        primary_segs
+            .iter()
+            .enumerate()
+            .find(|&(idx, s)| s.cusum >= 5.5 || is_confirmed_primary_deg(idx, s))
+            .map(|(_, s)| s.label.clone())
+            .or_else(|| {
+                if max_consecutive_win_deg >= 2 {
+                    win_flip_label
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                primary_segs
+                    .iter()
+                    .find(|s| seg_eligible(s) && s.status == SeverityLevel::Degraded)
+                    .map(|s| s.label.clone())
+            })
+    } else {
+        None
+    };
     let effective_peak = peak_seg_risk.max(if max_consecutive_win_deg >= 2 {
         win_flip_risk
     } else {
@@ -1224,11 +1263,24 @@ fn build_window_ranges(
     let mut start = 0usize;
     let mut acc_chars = 0usize;
 
+    // Break windows cleanly across multi-hour intra-day pauses (e.g. morning healthy work
+    // followed by a degraded evening resume on the same calendar day) so healthy earlier
+    // text never dilutes a newly flipped routing state.
+    const IDLE_GAP_SPLIT_MS: i64 = 45 * 60_000;
+
     for i in 0..n {
         let day_changed = i > start && days[i] != days[start];
+        let idle_gap = i > start
+            && raw.messages[i]
+                .timestamp_ms
+                .saturating_sub(raw.messages[i - 1].timestamp_ms)
+                >= IDLE_GAP_SPLIT_MS;
         let model_changed =
             i > start && msg_expected_model(raw, i) != msg_expected_model(raw, start);
-        if (day_changed && acc_chars >= 400) || (model_changed && acc_chars > 0) {
+        if (day_changed && acc_chars >= 400)
+            || (idle_gap && acc_chars >= 600)
+            || (model_changed && acc_chars > 0)
+        {
             let seg_num = ranges.len() + 1;
             let day_short = days[start].get(5..).unwrap_or(&days[start]);
             ranges.push((start, i - 1, format!("S{seg_num} · {day_short}")));
@@ -1245,7 +1297,18 @@ fn build_window_ranges(
         }
     }
     if start < n {
-        if !ranges.is_empty() && acc_chars < 350 && days[start] == days[ranges.last().unwrap().1] {
+        let can_merge_tail = if let Some(&(_, prev_end, _)) = ranges.last() {
+            let gap = raw.messages[start]
+                .timestamp_ms
+                .saturating_sub(raw.messages[prev_end].timestamp_ms);
+            acc_chars < 350
+                && days[start] == days[prev_end]
+                && msg_expected_model(raw, start) == msg_expected_model(raw, prev_end)
+                && gap < IDLE_GAP_SPLIT_MS
+        } else {
+            false
+        };
+        if can_merge_tail {
             if let Some(last) = ranges.last_mut() {
                 last.1 = n - 1;
             }
@@ -1436,24 +1499,20 @@ fn score_segment_ranges(
     (out, msg_to_seg)
 }
 
-/// Detect confirmed intra-day degradation episodes inside `window_segments` and propagate
-/// them into the corresponding `daily_segments` entry so healthy earlier hours on the same
-/// day cannot dilute a genuine mid-day or late-evening model flip to `0.0σ`.
-///
-/// A degraded window `ws[k]` (`status == Degraded && text_chars >= 600 && deficit >= 0.16
-/// && risk >= 3.5`) is confirmed if and only if EITHER:
-///   (a) Sustained: an adjacent window (`k-1` or `k+1`) on the same `expected_model` within
-///       1 calendar day also shows drift (`status >= Warning` or `risk >= 2.6 && deficit >= 0.14`),
-///   (b) Unrecovered severe cliff: `text_chars >= 1200 && message_count >= 3 && deficit >= 0.32
-///       && risk >= 4.5` with NO later healthy window on the same day.
-///
-/// Recomputes `daily_segments` CUSUM afterwards so multi-day flip accumulation is accurate.
-fn promote_confirmed_intraday_flips(
-    window_segments: &[SegmentAnalysis],
-    daily_segments: &mut [SegmentAnalysis],
-) {
-    if window_segments.is_empty() || daily_segments.is_empty() {
-        return;
+/// Returns `true` if `window_segments[k]` represents a confirmed degradation episode
+/// (either corroborated by an adjacent window on the same model within 1 calendar day,
+/// or an unrecovered severe cliff at the tail of that day) rather than an isolated
+/// mid-session single-window blip that immediately recovers.
+fn is_confirmed_degraded_window(window_segments: &[SegmentAnalysis], k: usize) -> bool {
+    let Some(ws) = window_segments.get(k) else {
+        return false;
+    };
+    if ws.status != SeverityLevel::Degraded
+        || ws.text_chars < 600
+        || ws.deficit < 0.16
+        || ws.risk < 3.5
+    {
+        return false;
     }
 
     let is_adj_corroborated = |a: &SegmentAnalysis, b: &SegmentAnalysis| -> bool {
@@ -1473,29 +1532,38 @@ fn promote_confirmed_intraday_flips(
         b.status >= SeverityLevel::Warning || (b.risk >= 2.6 && b.deficit >= 0.14)
     };
 
+    let prev_ok = k > 0 && is_adj_corroborated(ws, &window_segments[k - 1]);
+    let next_ok =
+        k + 1 < window_segments.len() && is_adj_corroborated(ws, &window_segments[k + 1]);
+    let has_later_same_day_recovery = window_segments[k + 1..]
+        .iter()
+        .take_while(|later| later.day == ws.day && later.expected_model == ws.expected_model)
+        .any(|later| later.status <= SeverityLevel::Mild && later.risk < 2.2);
+    let unrecovered_cliff = !has_later_same_day_recovery
+        && ws.deficit >= 0.30
+        && (ws.risk >= 4.1 || ws.deficit_z >= 4.4)
+        && ((ws.text_chars >= 1100 && ws.message_count >= 3)
+            || (ws.text_chars >= 800 && ws.message_count >= 5));
+
+    prev_ok || next_ok || unrecovered_cliff
+}
+
+/// Detect confirmed intra-day degradation episodes inside `window_segments` and propagate
+/// them into the corresponding `daily_segments` entry so healthy earlier hours on the same
+/// day cannot dilute a genuine mid-day or late-evening model flip to `0.0σ`.
+///
+/// Recomputes `daily_segments` CUSUM afterwards so multi-day flip accumulation is accurate.
+fn promote_confirmed_intraday_flips(
+    window_segments: &[SegmentAnalysis],
+    daily_segments: &mut [SegmentAnalysis],
+) {
+    if window_segments.is_empty() || daily_segments.is_empty() {
+        return;
+    }
+
     let mut best_by_day: HashMap<&str, &SegmentAnalysis> = HashMap::new();
     for (k, ws) in window_segments.iter().enumerate() {
-        if ws.status != SeverityLevel::Degraded
-            || ws.text_chars < 600
-            || ws.deficit < 0.16
-            || ws.risk < 3.5
-        {
-            continue;
-        }
-        let prev_ok = k > 0 && is_adj_corroborated(ws, &window_segments[k - 1]);
-        let next_ok =
-            k + 1 < window_segments.len() && is_adj_corroborated(ws, &window_segments[k + 1]);
-        let has_later_same_day_recovery = window_segments[k + 1..]
-            .iter()
-            .take_while(|later| later.day == ws.day && later.expected_model == ws.expected_model)
-            .any(|later| later.status <= SeverityLevel::Mild && later.risk < 2.2);
-        let unrecovered_cliff = ws.text_chars >= 1200
-            && ws.message_count >= 3
-            && ws.deficit >= 0.32
-            && ws.risk >= 4.5
-            && !has_later_same_day_recovery;
-
-        if prev_ok || next_ok || unrecovered_cliff {
+        if is_confirmed_degraded_window(window_segments, k) {
             let replace = best_by_day
                 .get(ws.day.as_str())
                 .map(|cur| ws.risk > cur.risk)

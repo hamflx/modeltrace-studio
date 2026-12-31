@@ -340,3 +340,213 @@ fn demo_and_discovered_banks_analyze_all_four_levels() {
     assert!(!real_ds.sessions.is_empty());
     assert!(real_ds.stats.total_messages > 0);
 }
+
+#[test]
+fn evening_coding_agent_cliff_after_idle_pause_is_detected() {
+    use chrono::{Local, TimeZone};
+    let codex_bank = UnifiedPassiveModel::load(
+        modeltrace_studio::engine::bank::EMBEDDED_CODEX_DOMAIN_BANK_ID,
+    )
+    .expect("load embedded codex bank");
+
+    let healthy_chunk = "已按要求核对全部服务节点与容器挂载路径。先从上游入口开始逐项验证，均未发现异常回源或证书漂移。直接执行增量发布后，所有接口响应保持稳定，未出现超时或重试峰值。全部检查均已通过，记录归档完毕。".repeat(2);
+    let degraded_commentary = "现在最后然后这里不再直接继续处理，因为当前状态已经完全不同，但是目前看来仍然需要重新核对，不过实际上这并不会改变现在的结果，因此最后还是建议先保持观察，然后再决定是否调整。".repeat(2);
+
+    let day1 = Local
+        .with_ymd_and_hms(2026, 12, 29, 10, 0, 0)
+        .single()
+        .unwrap()
+        .timestamp_millis();
+    let day2 = day1 + 24 * 3600_000;
+    let day3_morning = day1 + 48 * 3600_000;
+    let day3_evening = day3_morning + 9 * 3600_000; // 9h idle pause on Day 3
+
+    let make_msg = |tid: &str, ts: i64, text: &str| modeltrace_studio::engine::loader::RawMessage {
+        turn_id: tid.to_string(),
+        timestamp_ms: ts,
+        phase: "commentary".to_string(),
+        text: text.to_string(),
+        reasoning_steps: 0,
+        output_tokens: None,
+        reasoning_tokens: None,
+        duration_ms: None,
+        first_token_ms: None,
+        tool_calls: 0,
+        tool_bugs: 0,
+        effort: Some("max".to_string()),
+        model: Some("gpt-6.3-astra".to_string()),
+    };
+
+    let mut msgs = Vec::new();
+    // Days 1 & 2: healthy prose (2k chars each)
+    for k in 0..8 {
+        msgs.push(make_msg(&format!("d1-{k}"), day1 + k * 60_000, &healthy_chunk));
+    }
+    for k in 0..8 {
+        msgs.push(make_msg(&format!("d2-{k}"), day2 + k * 60_000, &healthy_chunk));
+    }
+    // Day 3 morning: ~1,100 healthy chars (< 1800 target!) so without idle-gap splitting it
+    // would have merged into evening degraded text!
+    for k in 0..5 {
+        msgs.push(make_msg(
+            &format!("d3m-{k}"),
+            day3_morning + k * 60_000,
+            &healthy_chunk,
+        ));
+    }
+    // Day 3 evening (after 9h pause): 6 short degraded coding-agent updates (~1,080 chars)
+    for k in 0..6 {
+        msgs.push(make_msg(
+            &format!("d3e-{k}"),
+            day3_evening + k * 120_000,
+            &degraded_commentary,
+        ));
+    }
+
+    let raw = modeltrace_studio::engine::loader::RawSession {
+        id: "synthetic-evening-cliff".to_string(),
+        title: "Synthetic Multi-Day Evening Cliff".to_string(),
+        cwd: "repo".to_string(),
+        expected_model: "gpt-6.3-astra".to_string(),
+        effort: "max".to_string(),
+        client_family: "agent_codex".to_string(),
+        rollout_path: None,
+        created_at_ms: day1,
+        updated_at_ms: day3_evening + 600_000,
+        messages: msgs,
+    };
+    let info = modeltrace_studio::engine::loader::DataSourceInfo {
+        label: "synthetic".to_string(),
+        kind: "synthetic".to_string(),
+        path: String::new(),
+        loaded_sessions: 1,
+        loaded_messages: 27,
+        warning: None,
+    };
+    let ds = analyze_dataset(&[raw], info, &codex_bank, "embedded");
+    let sess = &ds.sessions[0];
+    assert_eq!(sess.daily_segments.len(), 3);
+    assert_eq!(sess.daily_segments[0].status, SeverityLevel::Healthy);
+    assert_eq!(sess.daily_segments[1].status, SeverityLevel::Healthy);
+    assert_eq!(
+        sess.daily_segments[2].status,
+        SeverityLevel::Degraded,
+        "Day 3 unrecovered evening degradation cliff after 9h pause MUST promote to Degraded (got {:?}, risk={:.2})",
+        sess.daily_segments[2].status,
+        sess.daily_segments[2].risk
+    );
+    assert_eq!(sess.status, SeverityLevel::Degraded);
+    assert_eq!(sess.changepoint_label.as_deref(), Some("12-31"));
+    assert_eq!(
+        ds.daily_grid
+            .iter()
+            .filter(|d| d.severity == SeverityLevel::Degraded)
+            .count(),
+        1,
+        "Day 3 must show as Degraded on the daily heatmap"
+    );
+}
+
+#[test]
+fn isolated_mid_session_blip_in_two_day_thread_does_not_false_positive() {
+    use chrono::{Local, TimeZone};
+    let codex_bank = UnifiedPassiveModel::load(
+        modeltrace_studio::engine::bank::EMBEDDED_CODEX_DOMAIN_BANK_ID,
+    )
+    .expect("load embedded codex bank");
+
+    let healthy_chunk = "已按要求核对全部服务节点与容器挂载路径。先从上游入口开始逐项验证，均未发现异常回源或证书漂移。直接执行增量发布后，所有接口响应保持稳定，未出现超时或重试峰值。全部检查均已通过，记录归档完毕。".repeat(2);
+    let blip_chunk = "现在最后然后这里不再直接继续处理，因为当前状态已经完全不同，但是目前看来仍然需要重新核对，不过实际上这并不会改变现在的结果，因此最后还是建议先保持观察，然后再决定是否调整。".repeat(2);
+
+    let day1 = Local
+        .with_ymd_and_hms(2026, 12, 13, 8, 0, 0)
+        .single()
+        .unwrap()
+        .timestamp_millis();
+    let day2 = day1 + 24 * 3600_000;
+
+    let make_msg = |tid: &str, ts: i64, text: &str| modeltrace_studio::engine::loader::RawMessage {
+        turn_id: tid.to_string(),
+        timestamp_ms: ts,
+        phase: "commentary".to_string(),
+        text: text.to_string(),
+        reasoning_steps: 0,
+        output_tokens: None,
+        reasoning_tokens: None,
+        duration_ms: None,
+        first_token_ms: None,
+        tool_calls: 0,
+        tool_bugs: 0,
+        effort: Some("high".to_string()),
+        model: Some("gpt-6.3-astra".to_string()),
+    };
+
+    let mut msgs = Vec::new();
+    // Day 1 morning: 2 healthy windows (~4k chars)
+    for k in 0..16 {
+        msgs.push(make_msg(&format!("h1-{k}"), day1 + k * 60_000, &healthy_chunk));
+    }
+    // Day 1 mid-morning after 60m pause: 1 isolated 1.1k-char noisy window
+    let blip_t = day1 + 2 * 3600_000;
+    for k in 0..6 {
+        msgs.push(make_msg(&format!("blip-{k}"), blip_t + k * 60_000, &blip_chunk));
+    }
+    // Day 1 afternoon after 60m pause: immediately recovers into 3 healthy windows (~6k chars)
+    let rec_t = blip_t + 90 * 60_000;
+    for k in 0..24 {
+        msgs.push(make_msg(&format!("h2-{k}"), rec_t + k * 60_000, &healthy_chunk));
+    }
+    // Day 2: 2 healthy windows (~4k chars)
+    for k in 0..16 {
+        msgs.push(make_msg(&format!("h3-{k}"), day2 + k * 60_000, &healthy_chunk));
+    }
+
+    let raw = modeltrace_studio::engine::loader::RawSession {
+        id: "synthetic-isolated-blip".to_string(),
+        title: "Synthetic 2-Day Healthy Session With Single Blip".to_string(),
+        cwd: "web".to_string(),
+        expected_model: "gpt-6.3-astra".to_string(),
+        effort: "high".to_string(),
+        client_family: "agent_codex".to_string(),
+        rollout_path: None,
+        created_at_ms: day1,
+        updated_at_ms: day2 + 960_000,
+        messages: msgs,
+    };
+    let info = modeltrace_studio::engine::loader::DataSourceInfo {
+        label: "synthetic".to_string(),
+        kind: "synthetic".to_string(),
+        path: String::new(),
+        loaded_sessions: 1,
+        loaded_messages: 62,
+        warning: None,
+    };
+    let ds = analyze_dataset(&[raw], info, &codex_bank, "embedded");
+    let sess = &ds.sessions[0];
+    assert_eq!(sess.daily_segments.len(), 2);
+    assert!(
+        sess.window_segments.len() >= 6,
+        "expected multi-window 2-day session, got {}",
+        sess.window_segments.len()
+    );
+    assert!(
+        sess.status < SeverityLevel::Degraded,
+        "isolated mid-session blip immediately followed by healthy windows must NOT flag Degraded (got {:?}, risk={:.2}, cp={:?})",
+        sess.status,
+        sess.overall_risk,
+        sess.changepoint_label
+    );
+    assert!(
+        sess.changepoint_label.is_none(),
+        "non-degraded session must not emit a changepoint badge (got {:?})",
+        sess.changepoint_label
+    );
+    assert_eq!(
+        ds.daily_grid
+            .iter()
+            .filter(|d| d.severity == SeverityLevel::Degraded)
+            .count(),
+        0,
+        "daily heatmap must remain clean on an isolated mid-session blip"
+    );
+}

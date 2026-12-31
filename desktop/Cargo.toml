@@ -1,6 +1,6 @@
 [package]
 name = "modeltrace-studio"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 description = "ModelTrace Studio — native desktop analyzer for passive AI model fingerprinting and degradation diagnostics"
 
