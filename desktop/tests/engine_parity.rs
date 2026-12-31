@@ -550,3 +550,200 @@ fn isolated_mid_session_blip_in_two_day_thread_does_not_false_positive() {
         "daily heatmap must remain clean on an isolated mid-session blip"
     );
 }
+
+#[test]
+fn degraded_cliff_is_never_erased_by_nodata_or_mild_trailing_window() {
+    use chrono::{Local, TimeZone};
+    let codex_bank = UnifiedPassiveModel::load(
+        modeltrace_studio::engine::bank::EMBEDDED_CODEX_DOMAIN_BANK_ID,
+    )
+    .expect("load embedded codex bank");
+
+    let healthy_chunk = "已按要求核对全部服务节点与容器挂载路径。先从上游入口开始逐项验证，均未发现异常回源或证书漂移。直接执行增量发布后，所有接口响应保持稳定，未出现超时或重试峰值。全部检查均已通过，记录归档完毕。".repeat(2);
+    let degraded_chunk = "现在最后然后这里不再直接继续处理，因为当前状态已经完全不同，但是目前看来仍然需要重新核对，不过实际上这并不会改变现在的结果，因此最后还是建议先保持观察，然后再决定是否调整。".repeat(2);
+    // Neutral / mild trailing commentary (~200 chars each; 3 msgs = ~600 chars)
+    let mild_tail = "当前配置与发布流水线仍在运行中，已经完成安全扫描和容器构建，接下来会继续观察部署目标是否出现异常。";
+
+    let day1 = Local
+        .with_ymd_and_hms(2026, 12, 29, 10, 0, 0)
+        .single()
+        .unwrap()
+        .timestamp_millis();
+    let day2 = day1 + 24 * 3600_000;
+    let day3_morning = day1 + 48 * 3600_000;
+    let day3_evening = day3_morning + 9 * 3600_000;
+
+    let make_msg = |tid: &str, ts: i64, text: &str| modeltrace_studio::engine::loader::RawMessage {
+        turn_id: tid.to_string(),
+        timestamp_ms: ts,
+        phase: "commentary".to_string(),
+        text: text.to_string(),
+        reasoning_steps: 0,
+        output_tokens: None,
+        reasoning_tokens: None,
+        duration_ms: None,
+        first_token_ms: None,
+        tool_calls: 0,
+        tool_bugs: 0,
+        effort: Some("max".to_string()),
+        model: Some("gpt-6.3-astra".to_string()),
+    };
+
+    let build_base = || {
+        let mut msgs = Vec::new();
+        for k in 0..8 {
+            msgs.push(make_msg(&format!("d1-{k}"), day1 + k * 60_000, &healthy_chunk));
+        }
+        for k in 0..8 {
+            msgs.push(make_msg(&format!("d2-{k}"), day2 + k * 60_000, &healthy_chunk));
+        }
+        // Day 3 morning: ~4,000 healthy chars
+        for k in 0..18 {
+            msgs.push(make_msg(
+                &format!("d3m-{k}"),
+                day3_morning + k * 60_000,
+                &healthy_chunk,
+            ));
+        }
+        // Day 3 evening: 11 degraded messages (~1,980 chars -> closes a full ~1,900ch degraded window)
+        for k in 0..11 {
+            msgs.push(make_msg(
+                &format!("d3e-{k}"),
+                day3_evening + k * 120_000,
+                &degraded_chunk,
+            ));
+        }
+        msgs
+    };
+
+    // Case A: followed by an unscored <450ch NoData stub after a 50m gap (must NEVER count as recovery!)
+    let mut msgs_nodata = build_base();
+    msgs_nodata.push(make_msg(
+        "d3-stub",
+        day3_evening + 90 * 60_000,
+        &mild_tail.repeat(4),
+    ));
+    // Case B: followed immediately by a ~600ch Mild/short trailing tail (must NEVER erase the 5σ cliff!)
+    let mut msgs_mild = build_base();
+    for k in 0..12 {
+        msgs_mild.push(make_msg(
+            &format!("d3-tail-{k}"),
+            day3_evening + (24 + k * 2) * 60_000,
+            mild_tail,
+        ));
+    }
+
+    for (label, msgs) in [("nodata_stub", msgs_nodata), ("mild_tail", msgs_mild)] {
+        let last_ts = msgs.last().unwrap().timestamp_ms;
+        let raw = modeltrace_studio::engine::loader::RawSession {
+            id: format!("synthetic-tail-{label}"),
+            title: format!("Synthetic Tail {label}"),
+            cwd: "repo".to_string(),
+            expected_model: "gpt-6.3-astra".to_string(),
+            effort: "max".to_string(),
+            client_family: "agent_codex".to_string(),
+            rollout_path: None,
+            created_at_ms: day1,
+            updated_at_ms: last_ts,
+            messages: msgs,
+        };
+        let info = modeltrace_studio::engine::loader::DataSourceInfo {
+            label: "synthetic".to_string(),
+            kind: "synthetic".to_string(),
+            path: String::new(),
+            loaded_sessions: 1,
+            loaded_messages: raw.messages.len(),
+            warning: None,
+        };
+        let ds = analyze_dataset(&[raw], info, &codex_bank, "embedded");
+        let sess = &ds.sessions[0];
+        assert_eq!(
+            sess.daily_segments[2].status,
+            SeverityLevel::Degraded,
+            "[{label}] Day 3 degraded cliff MUST NOT be erased by trailing stub/tail (got {:?}, risk={:.2})",
+            sess.daily_segments[2].status,
+            sess.daily_segments[2].risk
+        );
+        assert_eq!(
+            sess.status,
+            SeverityLevel::Degraded,
+            "[{label}] session must remain Degraded"
+        );
+        assert_eq!(
+            ds.daily_grid
+                .iter()
+                .filter(|d| d.severity == SeverityLevel::Degraded)
+                .count(),
+            1,
+            "[{label}] Day 3 heatmap cell must remain Degraded"
+        );
+    }
+
+    // Also verify a Tier-1-healthy `agent_codex` day with 2/5 zero-reasoning status turns
+    // does NOT emit an inconsistent >3.5σ blue dot above the red degradation line.
+    let healthy_day_text = healthy_chunk.repeat(4);
+    let vec_h = extract_text_vector(&healthy_day_text, Some("zh")).unwrap();
+    let ctx = CanonicalContext {
+        expected_model: "gpt-6.3-astra".to_string(),
+        effort: "high".to_string(),
+        complexity: "M".to_string(),
+        client_family: "agent_codex".to_string(),
+        lang: "zh".to_string(),
+    };
+    let tel = vec![
+        modeltrace_studio::engine::bank::Tier0Telemetry {
+            output_tokens: Some(4300),
+            reasoning_tokens: Some(100),
+            duration_ms: None,
+            first_token_ms: None,
+            n_tools: 0,
+            n_tool_bugs: 0,
+        },
+        modeltrace_studio::engine::bank::Tier0Telemetry {
+            output_tokens: Some(2700),
+            reasoning_tokens: Some(50),
+            duration_ms: None,
+            first_token_ms: None,
+            n_tools: 0,
+            n_tool_bugs: 0,
+        },
+        modeltrace_studio::engine::bank::Tier0Telemetry {
+            output_tokens: Some(530),
+            reasoning_tokens: Some(0),
+            duration_ms: None,
+            first_token_ms: None,
+            n_tools: 0,
+            n_tool_bugs: 0,
+        },
+        modeltrace_studio::engine::bank::Tier0Telemetry {
+            output_tokens: Some(600),
+            reasoning_tokens: Some(0),
+            duration_ms: None,
+            first_token_ms: None,
+            n_tools: 0,
+            n_tool_bugs: 0,
+        },
+        modeltrace_studio::engine::bank::Tier0Telemetry {
+            output_tokens: Some(6500),
+            reasoning_tokens: Some(200),
+            duration_ms: None,
+            first_token_ms: None,
+            n_tools: 0,
+            n_tool_bugs: 0,
+        },
+    ];
+    let res = codex_bank.score_text_and_telemetry(
+        Some(&vec_h),
+        healthy_day_text.chars().count(),
+        &ctx,
+        &tel,
+        None,
+        450,
+    );
+    assert_eq!(res.status, "ok");
+    assert!(
+        res.combined_risk <= 2.2,
+        "Tier-1 healthy agent day with 2/5 z0 turns must NOT plot >2.2σ (got {:.2}σ)",
+        res.combined_risk
+    );
+}

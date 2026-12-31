@@ -1301,7 +1301,7 @@ fn build_window_ranges(
             let gap = raw.messages[start]
                 .timestamp_ms
                 .saturating_sub(raw.messages[prev_end].timestamp_ms);
-            acc_chars < 350
+            acc_chars < 450
                 && days[start] == days[prev_end]
                 && msg_expected_model(raw, start) == msg_expected_model(raw, prev_end)
                 && gap < IDLE_GAP_SPLIT_MS
@@ -1529,16 +1529,25 @@ fn is_confirmed_degraded_window(window_segments: &[SegmentAnalysis], k: usize) -
         if !day_ok {
             return false;
         }
-        b.status >= SeverityLevel::Warning || (b.risk >= 2.6 && b.deficit >= 0.14)
+        b.status >= SeverityLevel::Warning
+            || (b.deficit >= 0.14 && (b.risk >= 2.2 || b.deficit_z >= 2.5))
     };
 
     let prev_ok = k > 0 && is_adj_corroborated(ws, &window_segments[k - 1]);
     let next_ok =
         k + 1 < window_segments.len() && is_adj_corroborated(ws, &window_segments[k + 1]);
+    // Only a substantive, genuinely healthy later window (`status == Healthy`, >= 800 chars,
+    // `risk < 1.5`, `deficit <= 0.05`) counts as recovery — NEVER an unscored `NoData` stub
+    // (`NoData <= Mild`!) and NEVER a `Mild` still-drifting tail window!
     let has_later_same_day_recovery = window_segments[k + 1..]
         .iter()
         .take_while(|later| later.day == ws.day && later.expected_model == ws.expected_model)
-        .any(|later| later.status <= SeverityLevel::Mild && later.risk < 2.2);
+        .any(|later| {
+            later.status == SeverityLevel::Healthy
+                && later.text_chars >= 800
+                && later.risk < 1.5
+                && later.deficit <= 0.05
+        });
     let unrecovered_cliff = !has_later_same_day_recovery
         && ws.deficit >= 0.30
         && (ws.risk >= 4.1 || ws.deficit_z >= 4.4)

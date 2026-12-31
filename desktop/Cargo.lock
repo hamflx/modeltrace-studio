@@ -1099,7 +1099,7 @@ dependencies = [
 
 [[package]]
 name = "modeltrace-studio"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "chrono",
  "rusqlite",

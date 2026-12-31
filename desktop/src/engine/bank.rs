@@ -891,21 +891,22 @@ impl UnifiedPassiveModel {
             );
             if matches!(c.client_family.as_str(), "agent_codex" | "subagent") {
                 let mut agent_parts = Vec::new();
-                // On `agent_codex` multi-step loops, `low`/`medium`/`none` effort naturally
-                // emits zero-reasoning status turns. Only treat `z0` as a Tier-0 anomaly on
-                // `high`/`xhigh`/`max` effort when >= 5 turns exist AND z0_rate >= 40%!
+                // On `agent_codex` multi-step loops, `low`/`medium`/`none` effort (and short
+                // automation/status turns) naturally emits zero-reasoning turns. Only treat `z0`
+                // as a Tier-0 anomaly on `high`/`xhigh`/`max` effort when >= 6 turns exist AND
+                // at least half (`>= 50%`) drop reasoning tokens.
                 let high_effort = matches!(c.effort.as_str(), "high" | "xhigh" | "max");
                 if high_effort {
                     let reas_obs: Vec<u64> = telemetry
                         .iter()
                         .filter_map(|r| r.reasoning_tokens)
                         .collect();
-                    let obs_z0_rate = if reas_obs.len() >= 5 {
+                    let obs_z0_rate = if reas_obs.len() >= 6 {
                         reas_obs.iter().filter(|&&v| v == 0).count() as f64 / reas_obs.len() as f64
                     } else {
                         0.0
                     };
-                    if obs_z0_rate >= 0.40 {
+                    if obs_z0_rate >= 0.50 {
                         if let Some(z0) = zz {
                             agent_parts.push(0.7 * z0);
                         }
@@ -963,7 +964,14 @@ impl UnifiedPassiveModel {
         if let Some(t0) = t0_score {
             has_any_tier = true;
             let w0 = if c.effort != "none" { 1.0 } else { 0.85 };
-            active_signals.push(w0 * t0.max(0.0));
+            let mut scaled = w0 * t0.max(0.0);
+            // When Tier-1 text already strongly confirms the expected/higher-tier model
+            // (`deficit <= 0.05`), cap standalone Tier-0 risk at `2.2σ` so a healthy day
+            // never plots an inconsistent >3.5σ blue dot above the red degradation line.
+            if has_t1 && deficit.unwrap_or(0.0) <= 0.05 {
+                scaled = scaled.min(2.2);
+            }
+            active_signals.push(scaled);
         }
         if let Some(t2) = t2_score {
             // A non-firing Tier-2 check (0% tool bugs on a short <450-char heartbeat) must NOT
